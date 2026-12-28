@@ -22,8 +22,21 @@ PORT = 8889
 HLS_DIR = "/tmp/hdmi-hls"
 ESP32_URL = "http://192.168.50.214"
 NONCE_TTL = 3600  # 1 hour
+NONCE_MAX = 1000  # GET / and /nonce need no auth, so without a cap a request loop grows the store for an hour
 FRAME_PATH = "/dev/shm/dmr39.jpg"
 RESTART_EVERY = 24 * 3600
+IDLE_STOP = 60  # stop encoding this long after the last viewer request
+START_WAIT = 8  # hold the first playlist request this long while ffmpeg starts (hls.js gives up at 10 s)
+
+# Only /hls and /mjpeg count as watching. "/" must not: uptime checks load it.
+last_viewer = float("-inf")
+
+def viewer_seen():
+    global last_viewer
+    last_viewer = time.monotonic()
+
+def watched():
+    return time.monotonic() - last_viewer < IDLE_STOP
 
 # VAAPI driver: iHD for Gen9+ (Jasper Lake, etc), i965 for Ivy Bridge
 if "LIBVA_DRIVER_NAME" not in os.environ:
@@ -45,6 +58,9 @@ def issue_nonce():
         expired = [k for k, v in valid_nonces.items() if v < now]
         for k in expired:
             del valid_nonces[k]
+        # ponytail: oldest-first eviction; a flood can evict a viewer's nonce, whose page refetches one on 403
+        while len(valid_nonces) >= NONCE_MAX:
+            del valid_nonces[next(iter(valid_nonces))]
         valid_nonces[token] = now + NONCE_TTL
     return token
 
@@ -59,14 +75,17 @@ def check_nonce(token):
         return False
 
 def hls_loop():
-    """Run ffmpeg to produce HLS segments with muxed video+audio. Restarts on failure."""
+    """Run ffmpeg to produce HLS segments with muxed video+audio while someone watches. Restarts on failure."""
     while True:
         os.makedirs(HLS_DIR, exist_ok=True)
-        for f in glob.glob(os.path.join(HLS_DIR, "*")):
+        for f in glob.glob(os.path.join(HLS_DIR, "*")) + [FRAME_PATH]:  # not the last session's picture
             try:
                 os.remove(f)
             except FileNotFoundError:
                 pass
+        while not watched():
+            time.sleep(0.2)
+        started = time.monotonic()
         proc = subprocess.Popen([
             "ffmpeg", "-y",
             "-init_hw_device", "vaapi=va:/dev/dri/renderD128",
@@ -87,7 +106,7 @@ def hls_loop():
             "-f", "hls",
             "-hls_time", "1",
             "-hls_list_size", "5",
-            "-hls_flags", "delete_segments+independent_segments",
+            "-hls_flags", "delete_segments+independent_segments+omit_endlist",  # an end mark freezes players for good
             "-hls_start_number_source", "epoch",  # sequence numbers stay unique across restarts
             "-hls_segment_filename", os.path.join(HLS_DIR, "seg%03d.ts"),
             os.path.join(HLS_DIR, "stream.m3u8"),
@@ -95,12 +114,13 @@ def hls_loop():
             "-map", "0:v", "-c:v", "copy",
             "-f", "image2", "-update", "1", "-atomic_writing", "1", FRAME_PATH,
         ], stderr=subprocess.DEVNULL)
-        try:
-            # ponytail: daily restart bounds any residual A/V drift; drop once wallclock fix proves out
-            proc.wait(timeout=RESTART_EVERY)
-        except subprocess.TimeoutExpired:
+        # ponytail: daily restart bounds any residual A/V drift; drop once wallclock fix proves out
+        while proc.poll() is None and watched() and time.monotonic() - started < RESTART_EVERY:
+            time.sleep(1)
+        if proc.poll() is None:
             proc.terminate()
             proc.wait()
+            continue
         print(f"ffmpeg exited with code {proc.returncode}, restarting in 3s...")
         time.sleep(3)
 
@@ -316,6 +336,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(403)
                 self.end_headers()
                 return
+            viewer_seen()
+            if fname == "stream.m3u8":
+                give_up = time.monotonic() + START_WAIT
+                while not os.path.exists(fpath) and time.monotonic() < give_up:
+                    time.sleep(0.1)
             try:
                 with open(fpath, "rb") as f:
                     data = f.read()
@@ -351,6 +376,7 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(10)  # a client that stops reading can't block write() forever
             try:
                 while time.time() < end:
+                    viewer_seen()
                     try:
                         m = os.stat(FRAME_PATH).st_mtime_ns
                         if m != last:
